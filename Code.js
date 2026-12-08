@@ -117,6 +117,13 @@ function syncEvent(event) {
   if (event.status === 'cancelled' || event.eventType !== 'default') return;
   const start = event.start.date ? new Date(event.start.date) : new Date(event.start.dateTime);
   if (start < MIN_SYNC_DATE || start > MAX_SYNC_DATE) return;
+
+  const isOrganizer = event.organizer && event.organizer.email === HOST_ID;
+  if (!isOrganizer && event.guestsCanInviteOthers === false) {
+    Logger.log(`Skipped (no permission to invite): ${getSummaryForLog(event)}`);
+    return;
+  }
+  
   const attendeesInvited = inviteAttendees(event);
   const responseStatusSynced = syncResponseStatus(event);
   if (attendeesInvited || responseStatusSynced) {
