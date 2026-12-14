@@ -7,6 +7,10 @@ const GUEST_IDS = ['my-second-account@example.com'];
 if (GUEST_IDS.some(email => /@example\.com$/i.test(email))) {
   throw new Error('Please set GUEST_IDS to your actual email address. Emails with @example.com are not allowed.');
 }
+// [OPTIONAL] Set true ONLY on the sub account (the one whose GUEST_IDS is your main account) to always follow the response
+//            status of the main account when the statuses of the two accounts differ. Do not set true on both accounts.
+//            When false (default), a warning is notified when they differ, as before.
+const PREFER_GUEST_STATUS = false;
 // [REQUIRED] Date range to sync calendar. When MIN is -1 and MAX is 30, they mean events from yesterday to 30 days from today will be synced.
 const MIN_SYNC_DATE = getRelativeDate(-1);
 const MAX_SYNC_DATE = getRelativeDate(30);
@@ -178,12 +182,26 @@ function syncResponseStatus(event) {
     Logger.log(`Syncing status: ${getSummaryForLog(event)}`);
     return true; // Event is modified
   } else if (!isAllStatusEqual || (attendeesStatus.length > 0 && attendeesStatus[0] !== myStatus)) {
+    if (PREFER_GUEST_STATUS && isAllStatusEqual) {
+      // Only when PREFER_GUEST_STATUS is true: follow the other account instead of warning
+      setMyStatus(event, attendeesStatus[0]);
+      Logger.log(`Syncing status (following the other account): ${getSummaryForLog(event)}`);
+      return true; // Event is modified
+    }
     warn(`Calendar sync failed: ${getSummaryForLog(event)}`);
     Logger.log(`Syncing status failed: ${getSummaryForLog(event)}`);
   } else {
     Logger.log(`Status already synced: ${getSummaryForLog(event)}`);
   }
   return false; // Event is not mofidied
+}
+
+// Set the response status of HOST_ID
+function setMyStatus(event, status) {
+  event.attendees = event.attendees.map(attendee => {
+    if (attendee.email === HOST_ID) attendee.responseStatus = status;
+    return attendee;
+  });
 }
 
 function getSummaryForLog(event) {
