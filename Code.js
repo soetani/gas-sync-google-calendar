@@ -82,6 +82,7 @@ function sync() {
   const syncToken = properties.getProperty('syncToken');
   let events;
   let pageToken;
+  const allEvents = [];
 
   const options = { maxResults: 100 };
   if (syncToken) options.syncToken = syncToken;
@@ -100,11 +101,25 @@ function sync() {
       }
     }
 
-    if (events.items && events.items.length > 0) events.items.forEach(event => syncEvent(event));
+    if (events.items && events.items.length > 0) allEvents.push(...events.items);
     pageToken = events.nextPageToken;
   } while (pageToken);
 
+  // The API does not return events in chronological order, so sort them to process from the nearest one
+  allEvents.sort((a, b) => {
+    const timeA = getStartTime(a);
+    const timeB = getStartTime(b);
+    return timeA === timeB ? 0 : (timeA < timeB ? -1 : 1);
+  });
+  allEvents.forEach(event => syncEvent(event));
+
   properties.setProperty('syncToken', events.nextSyncToken);
+}
+
+// Start time in milliseconds. Events without start (e.g. cancelled ones) are processed last
+function getStartTime(event) {
+  if (!event.start) return Infinity;
+  return new Date(event.start.date || event.start.dateTime).getTime();
 }
 
 function getRelativeDate(daysOffset) {
