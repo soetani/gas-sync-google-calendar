@@ -133,6 +133,16 @@ function getRelativeDate(daysOffset) {
 }
 
 function syncEvent(event) {
+  // Out of office events cannot have attendees, so they are copied to regular events that invite the guests
+  if (event.status === 'cancelled') {
+    // Cancelled events have no eventType, so try removing the copy (ignored if there is none), then fall through to the usual return
+    // Exceptions of recurring events never have a copy, so they are skipped
+    if (!event.recurringEventId) removeOutOfOfficeCopy(event);
+  }
+  if (event.status !== 'cancelled' && event.eventType === 'outOfOffice') {
+    copyOutOfOffice(event);
+    return;
+  }
   if (event.status === 'cancelled' || event.eventType !== 'default') return;
   const start = event.start.date ? new Date(event.start.date) : new Date(event.start.dateTime);
   if (start < MIN_SYNC_DATE || start > MAX_SYNC_DATE) return;
@@ -202,6 +212,64 @@ function setMyStatus(event, status) {
     if (attendee.email === HOST_ID) attendee.responseStatus = status;
     return attendee;
   });
+}
+
+// Out of office events cannot have attendees, and calendars cannot be shared across the organizations in detail.
+// So for each of its own out of office events, the script creates a regular event "[Out of office] ..." in its own
+// calendar. The guest(s) are invited and the responses are synced by the same flow as the other events.
+// The copy is created, updated and removed together with its source event.
+
+// Event id of the copy. Deterministic (hex of the source id) so no mapping needs to be stored.
+// Calendar event ids only accept a-v and 0-9, and hex digits satisfy it.
+function getOutOfOfficeCopyId(event) {
+  const hex = event.id.split('').map(c => c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+  return `ooo${hex}`;
+}
+
+// Create the regular event of an out of office, or update it when it already exists. Failures are only reported (warn).
+function copyOutOfOffice(event) {
+  if (event.recurringEventId) {
+    Logger.log(`Skipping an exception of recurring out of office: ${getSummaryForLog(event)}`);
+    return;
+  }
+  const start = event.start.date ? new Date(event.start.date) : new Date(event.start.dateTime);
+  if (start < MIN_SYNC_DATE || start > MAX_SYNC_DATE) return;
+
+  const copyId = getOutOfOfficeCopyId(event);
+  const body = {
+    summary: `[Out of office] ${event.summary || ''}`.trim(),
+    description: event.description,
+    start: event.start,
+    end: event.end,
+    recurrence: event.recurrence,
+  };
+  try {
+    try {
+      Calendar.Events.insert(Object.assign({ id: copyId, transparency: 'opaque' }, body), HOST_ID, { sendUpdates: 'none' });
+      Logger.log(`Created out of office event: ${getSummaryForLog(event)}`);
+    } catch (e) {
+      if (!/already exists/i.test(e.message)) throw e;
+      // The copy already exists. patch keeps the attendees that were invited by the usual flow.
+      Calendar.Events.patch(Object.assign({ status: 'confirmed' }, body), HOST_ID, copyId, { sendUpdates: 'none' });
+      Logger.log(`Updated out of office event: ${getSummaryForLog(event)}`);
+    }
+  } catch (e) {
+    warn(`Out of office copy failed: ${getSummaryForLog(event)} (${e.message})`);
+    Logger.log(`Out of office copy failed: ${getSummaryForLog(event)} (${e.message})`);
+  }
+}
+
+// Remove the copy of a cancelled event. A cancelled event has no event type, so this is tried for every cancelled
+// event. Most of them have no copy ("not found"), which is ignored.
+function removeOutOfOfficeCopy(event) {
+  try {
+    Calendar.Events.remove(HOST_ID, getOutOfOfficeCopyId(event), { sendUpdates: 'all' });
+    Logger.log(`Removed out of office event of the cancelled event: ${event.id}`);
+  } catch (e) {
+    if (/not found|deleted|gone/i.test(e.message)) return;
+    warn(`Out of office event removal failed: ${event.id} (${e.message})`);
+    Logger.log(`Out of office event removal failed: ${event.id} (${e.message})`);
+  }
 }
 
 function getSummaryForLog(event) {

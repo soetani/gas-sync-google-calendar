@@ -26,6 +26,10 @@ e.g. You have `a@gmail.com` and `b@gmail.com`
 
 By default, when the statuses differ, the script only notifies a warning. If you mainly use one account (the main account), set `PREFER_GUEST_STATUS` to `true` **only on the other (sub) account**, the one whose `GUEST_IDS` is the main account. The sub account then always follows the status of the main account when they differ. Nothing changes unless you set it. Do not set `true` on both accounts.
 
+### Out of office
+
+Out of office events cannot have guests, so the script creates an `[Out of office] <title>` event in your calendar for each of your out of office events. The guests are invited in the same way as the other events. Run `fullSync()` once to copy the existing ones. The title and description are shared with the guests even if the original is private. Exceptions of a recurring out of office are not copied.
+
 ## How to use
 
 **IT IS REQUIRED TO EXECUTE THE SCRIPT ON BOTH ACCOUNTS TO SYNC EVENTS.**
