@@ -7,6 +7,10 @@ const GUEST_IDS = ['my-second-account@example.com'];
 if (GUEST_IDS.some(email => /@example\.com$/i.test(email))) {
   throw new Error('Please set GUEST_IDS to your actual email address. Emails with @example.com are not allowed.');
 }
+// [OPTIONAL] Set true ONLY on the sub account (the one whose GUEST_IDS is your main account) to always follow the response
+//            status of the main account when the statuses of the two accounts differ. Do not set true on both accounts.
+//            When false (default), a warning is notified when they differ, as before.
+const PREFER_GUEST_STATUS = false;
 // [REQUIRED] Date range to sync calendar. When MIN is -1 and MAX is 30, they mean events from yesterday to 30 days from today will be synced.
 const MIN_SYNC_DATE = getRelativeDate(-1);
 const MAX_SYNC_DATE = getRelativeDate(30);
@@ -82,6 +86,7 @@ function sync() {
   const syncToken = properties.getProperty('syncToken');
   let events;
   let pageToken;
+  const allEvents = [];
 
   const options = { maxResults: 100 };
   if (syncToken) options.syncToken = syncToken;
@@ -100,11 +105,25 @@ function sync() {
       }
     }
 
-    if (events.items && events.items.length > 0) events.items.forEach(event => syncEvent(event));
+    if (events.items && events.items.length > 0) allEvents.push(...events.items);
     pageToken = events.nextPageToken;
   } while (pageToken);
 
+  // The API does not return events in chronological order, so sort them to process from the nearest one
+  allEvents.sort((a, b) => {
+    const timeA = getStartTime(a);
+    const timeB = getStartTime(b);
+    return timeA === timeB ? 0 : (timeA < timeB ? -1 : 1);
+  });
+  allEvents.forEach(event => syncEvent(event));
+
   properties.setProperty('syncToken', events.nextSyncToken);
+}
+
+// Start time in milliseconds. Events without start (e.g. cancelled ones) are processed last
+function getStartTime(event) {
+  if (!event.start) return Infinity;
+  return new Date(event.start.date || event.start.dateTime).getTime();
 }
 
 function getRelativeDate(daysOffset) {
@@ -114,6 +133,16 @@ function getRelativeDate(daysOffset) {
 }
 
 function syncEvent(event) {
+  // Out of office events cannot have attendees, so they are copied to regular events that invite the guests
+  if (event.status === 'cancelled') {
+    // Cancelled events have no eventType, so try removing the copy (ignored if there is none), then fall through to the usual return
+    // Exceptions of recurring events never have a copy, so they are skipped
+    if (!event.recurringEventId) removeOutOfOfficeCopy(event);
+  }
+  if (event.status !== 'cancelled' && event.eventType === 'outOfOffice') {
+    copyOutOfOffice(event);
+    return;
+  }
   if (event.status === 'cancelled' || event.eventType !== 'default') return;
   const start = event.start.date ? new Date(event.start.date) : new Date(event.start.dateTime);
   if (start < MIN_SYNC_DATE || start > MAX_SYNC_DATE) return;
@@ -170,12 +199,84 @@ function syncResponseStatus(event) {
     Logger.log(`Syncing status: ${getSummaryForLog(event)}`);
     return true; // Event is modified
   } else if (!isAllStatusEqual || (attendeesStatus.length > 0 && attendeesStatus[0] !== myStatus)) {
+    if (PREFER_GUEST_STATUS && isAllStatusEqual) {
+      // Only when PREFER_GUEST_STATUS is true: follow the other account instead of warning
+      setMyStatus(event, attendeesStatus[0]);
+      Logger.log(`Syncing status (following the other account): ${getSummaryForLog(event)}`);
+      return true; // Event is modified
+    }
     warn(`Calendar sync failed: ${getSummaryForLog(event)}`);
     Logger.log(`Syncing status failed: ${getSummaryForLog(event)}`);
   } else {
     Logger.log(`Status already synced: ${getSummaryForLog(event)}`);
   }
   return false; // Event is not mofidied
+}
+
+// Set the response status of HOST_ID
+function setMyStatus(event, status) {
+  event.attendees = event.attendees.map(attendee => {
+    if (attendee.email === HOST_ID) attendee.responseStatus = status;
+    return attendee;
+  });
+}
+
+// Out of office events cannot have attendees, and calendars cannot be shared across the organizations in detail.
+// So for each of its own out of office events, the script creates a regular event "[Out of office] ..." in its own
+// calendar. The guest(s) are invited and the responses are synced by the same flow as the other events.
+// The copy is created, updated and removed together with its source event.
+
+// Event id of the copy. Deterministic (hex of the source id) so no mapping needs to be stored.
+// Calendar event ids only accept a-v and 0-9, and hex digits satisfy it.
+function getOutOfOfficeCopyId(event) {
+  const hex = event.id.split('').map(c => c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+  return `ooo${hex}`;
+}
+
+// Create the regular event of an out of office, or update it when it already exists. Failures are only reported (warn).
+function copyOutOfOffice(event) {
+  if (event.recurringEventId) {
+    Logger.log(`Skipping an exception of recurring out of office: ${getSummaryForLog(event)}`);
+    return;
+  }
+  const start = event.start.date ? new Date(event.start.date) : new Date(event.start.dateTime);
+  if (start < MIN_SYNC_DATE || start > MAX_SYNC_DATE) return;
+
+  const copyId = getOutOfOfficeCopyId(event);
+  const body = {
+    summary: `[Out of office] ${event.summary || ''}`.trim(),
+    description: event.description,
+    start: event.start,
+    end: event.end,
+    recurrence: event.recurrence,
+  };
+  try {
+    try {
+      Calendar.Events.insert(Object.assign({ id: copyId, transparency: 'opaque' }, body), HOST_ID, { sendUpdates: 'none' });
+      Logger.log(`Created out of office event: ${getSummaryForLog(event)}`);
+    } catch (e) {
+      if (!/already exists/i.test(e.message)) throw e;
+      // The copy already exists. patch keeps the attendees that were invited by the usual flow.
+      Calendar.Events.patch(Object.assign({ status: 'confirmed' }, body), HOST_ID, copyId, { sendUpdates: 'none' });
+      Logger.log(`Updated out of office event: ${getSummaryForLog(event)}`);
+    }
+  } catch (e) {
+    warn(`Out of office copy failed: ${getSummaryForLog(event)} (${e.message})`);
+    Logger.log(`Out of office copy failed: ${getSummaryForLog(event)} (${e.message})`);
+  }
+}
+
+// Remove the copy of a cancelled event. A cancelled event has no event type, so this is tried for every cancelled
+// event. Most of them have no copy ("not found"), which is ignored.
+function removeOutOfOfficeCopy(event) {
+  try {
+    Calendar.Events.remove(HOST_ID, getOutOfOfficeCopyId(event), { sendUpdates: 'all' });
+    Logger.log(`Removed out of office event of the cancelled event: ${event.id}`);
+  } catch (e) {
+    if (/not found|deleted|gone/i.test(e.message)) return;
+    warn(`Out of office event removal failed: ${event.id} (${e.message})`);
+    Logger.log(`Out of office event removal failed: ${event.id} (${e.message})`);
+  }
 }
 
 function getSummaryForLog(event) {
